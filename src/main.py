@@ -1,11 +1,13 @@
+import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import tarfile
 import time
 import zipfile
-from typing import List, Dict
+from typing import Callable, Dict, List, Optional
 
 import magic
 import requests
@@ -18,6 +20,7 @@ from supervisely.io.fs import (
     get_file_name,
     get_subdirs,
     list_dir_recursively,
+    silent_remove,
 )
 from supervisely.io.json import load_json_file
 from tqdm import tqdm
@@ -49,6 +52,24 @@ class NoArchiveError(Exception):
     """
 
 
+class StorageUnreachableError(NoArchiveError):
+    """
+    The API cannot reach the storage of archives, or the API itself does not answer
+    """
+
+
+class StorageBusyError(Exception):
+    """
+    The storage has no free place for this download now
+
+    :param retry_after: seconds the storage asks to wait
+    """
+
+    def __init__(self, retry_after: int):
+        self.retry_after = retry_after
+        super().__init__("The storage is busy")
+
+
 def raise_exception_with_troubleshooting_link(error: Exception) -> None:
     """
     Raise exception with troubleshooting link
@@ -68,6 +89,23 @@ EXPIRED_ACCESS_TITLE = (
 )
 EXPIRED_ACCESS_DESCRIPTION = f"Please contact support to restore your data."
 
+# 3 h 45 min of 4 hours
+RENEW_AFTER_SHARE = 15 / 16
+# a link can end during a long download
+LINK_REFUSED_STATUSES = (401, 403, 404, 410)
+
+# too many downloads at the moment
+STORAGE_BUSY_STATUSES = (429, 503)
+BUSY_MESSAGE = "The storage of archives is busy. The download starts or goes on by itself, waiting"
+UNREACHABLE_MESSAGE = (
+    "The storage of archives can't be reached. The download goes on by itself, waiting"
+)
+FIRST_PAUSE_SEC = 5
+MAX_PAUSE_SEC = 120
+MAX_RETRY_AFTER_SEC = 600
+# without a single new byte
+MAX_WAIT_SEC = 6 * 60 * 60
+
 NO_RIGHTS_MESSAGE = (
     "You don't have the rights to download this project. "
     "Please ask an admin or a developer of the team to restore or download it."
@@ -75,6 +113,12 @@ NO_RIGHTS_MESSAGE = (
 NO_ARCHIVE_MESSAGE = (
     "This project has no archive. "
     "Please check that the project is archived and isn't in the trash bin."
+)
+MISSING_ARCHIVE_MESSAGE = "The archive of this project is not available. Please contact support."
+UNAVAILABLE_MESSAGE = "The archive can't be reached right now. Please try again later."
+DAMAGED_MESSAGE = (
+    "The archive was not downloaded correctly. "
+    "Please try again and contact support if it happens again."
 )
 
 
@@ -115,32 +159,136 @@ def raise_exception_expired_access():
     raise ExpiredAccessError(EXPIRED_ACCESS_TITLE)
 
 
-def download_file_from_storage(shared_link: str, destination_path: str, ent_type: str) -> None:
+def get_md5(link: str, response: requests.Response) -> Optional[str]:
+    """
+    Get MD5 of the whole file, if the storage tells it
+
+    :param link: link to file
+    :param response: response of the storage
+    :return: MD5 or None
+    """
+
+    # S3 gives it as ETag, but not for a file that was uploaded in parts
+    etag = response.headers.get("etag", "").strip('"')
+    if is_s3_link(link) and re.fullmatch(r"[0-9a-f]{32}", etag):
+        return etag
+    return None
+
+
+class ArchiveLink:
+    """
+    Link to a file of the archive. It must be made as soon as the link is received:
+    the time is counted from then, as the clock of this computer may be wrong
+
+    :param url: address of the file
+    """
+
+    def __init__(self, url: str):
+        self.url = url
+        lifetime = re.search(r"[?&]X-Amz-Expires=(\d+)", url)
+        self._renew_time = (
+            time.monotonic() + int(lifetime[1]) * RENEW_AFTER_SHARE if lifetime else None
+        )
+
+    def is_ending(self) -> bool:
+        """
+        Check if it is time to get another link
+
+        :return: True if it is, False if not or if the end of the link is not known
+        """
+
+        return self._renew_time is not None and time.monotonic() > self._renew_time
+
+
+def is_s3_link(link: str) -> bool:
+    """
+    Check if the link leads to an S3 storage
+
+    :param link: link to file
+    :return: True if it is
+    """
+
+    return "X-Amz-Signature=" in link
+
+
+def get_retry_after(response: requests.Response) -> int:
+    """
+    Get seconds the storage asks to wait
+
+    :param response: response of the storage
+    :return: seconds, 0 if it does not ask
+    """
+
+    value = response.headers.get("retry-after", "")
+    return min(int(value), MAX_RETRY_AFTER_SEC) if value.isdecimal() else 0
+
+
+def wait_for_storage(message: str, pause_idx: int, retry_after: int = 0) -> None:
+    """
+    Pause a download and show it to the user. Pauses grow, and a part of them is random,
+    so that downloads that were refused together do not come back together.
+
+    :param message: message for the user
+    :param pause_idx: number of pauses made in a row
+    :param retry_after: seconds the storage asks to wait
+    """
+
+    pause = min(FIRST_PAUSE_SEC * 2 ** min(pause_idx, 10), MAX_PAUSE_SEC)
+    pause = retry_after + pause * random.uniform(0.5, 1)
+    message = f"{message} {round(pause)} s"
+    sly.logger.info(message)
+    sly.Progress(message, 1)  # it is shown in the list of tasks
+    time.sleep(pause)
+
+
+def download_file_from_storage(
+    link: ArchiveLink,
+    get_new_link: Callable[[], ArchiveLink],
+    destination_path: str,
+    ent_type: str,
+) -> None:
     """
     Download file from storage with progress bar
 
-    :param shared_link: shared link to file
+    :param link: link to file
+    :param get_new_link: returns another link to the file, for when the first ends or is refused
     :param destination_path: path to save file
     :param ent_type: type of archive
     """
 
-    direct_link = shared_link.replace("dl=0", "dl=1")
+    is_link_refused = False
+    was_renewed_after_error = False
     sly.logger.info(f"Started downloading backup {ent_type}")
 
     retry_attemp = 0
     timeout = 10
+    pause_idx = 0
+    last_byte_time = time.monotonic()
 
     total_size = None
+    md5 = None
+    file_hash = hashlib.md5()
+
+    # nothing is known about a file left by an earlier run
+    silent_remove(destination_path)
 
     while True:
         try:
-            with open(destination_path, "ab") as file:
-                response = requests.get(
-                    direct_link,
-                    stream=True,
-                    headers={"Range": f"bytes={file.tell()}-"},
-                    timeout=timeout,
-                )
+            if is_link_refused or link.is_ending():
+                new_link = get_new_link()
+                if is_link_refused and new_link.url == link.url:
+                    raise_exception_expired_access()
+                link = new_link
+                is_link_refused = False
+            # closed before any pause: an open response keeps its place in the storage
+            with open(destination_path, "ab") as file, requests.get(
+                link.url.replace("dl=0", "dl=1"),
+                stream=True,
+                headers={"Range": f"bytes={file.tell()}-"},
+                timeout=timeout,
+            ) as response:
+                if response.status_code in STORAGE_BUSY_STATUSES and is_s3_link(link.url):
+                    raise StorageBusyError(get_retry_after(response))
                 content_type = response.headers.get("content-type")
                 available_content_types = [
                     "application/binary",
@@ -150,6 +298,10 @@ def download_file_from_storage(shared_link: str, destination_path: str, ent_type
                 if response.status_code != 206 and content_type not in available_content_types:
                     msg = f"Status code: {response.status_code}, content type: {content_type}."
                     sly.logger.warning(msg)
+                    is_link_refused = response.status_code in LINK_REFUSED_STATUSES
+                    # some storages answer an ended link with an error of another kind
+                    if not is_link_refused and is_s3_link(link.url) and not was_renewed_after_error:
+                        is_link_refused = was_renewed_after_error = True
                     raise requests.exceptions.RequestException(msg)
                 if total_size is None:
                     total_size = int(response.headers.get("content-length", 0))
@@ -158,25 +310,51 @@ def download_file_from_storage(shared_link: str, destination_path: str, ent_type
                         total=total_size,
                         is_size=True,
                     )
+                    md5 = get_md5(link.url, response)
                 sly.logger.debug("Connection established")
                 for chunk in response.iter_content(chunk_size=8192):
                     if chunk:
                         retry_attemp = 0
+                        pause_idx = 0
+                        was_renewed_after_error = False
+                        last_byte_time = time.monotonic()
                         file.write(chunk)
+                        if md5:
+                            file_hash.update(chunk)
                         progress_bar.update(len(chunk))
+                size = file.tell()
+            # a cut connection can look like the end of the file
+            if size < total_size:
+                raise requests.exceptions.RequestException(f"{size} of {total_size} bytes")
+            if (total_size and size > total_size) or (md5 and file_hash.hexdigest() != md5):
+                raise NoArchiveError(DAMAGED_MESSAGE)
+        except (StorageBusyError, StorageUnreachableError) as e:
+            if time.monotonic() - last_byte_time > MAX_WAIT_SEC:
+                raise NoArchiveError(UNAVAILABLE_MESSAGE) from None
+            if isinstance(e, StorageBusyError):
+                wait_for_storage(BUSY_MESSAGE, pause_idx, e.retry_after)
+            else:
+                # there was a link before, so hours of downloading may be behind
+                wait_for_storage(UNREACHABLE_MESSAGE, pause_idx)
+            pause_idx += 1
+        except (NoArchiveError, ExpiredAccessError):
+            raise
         except requests.exceptions.RequestException as e:
             retry_attemp += 1
             if timeout < 90:
                 timeout += 10
             if retry_attemp == 9:
-                raise_exception_expired_access()
+                if is_link_refused:
+                    raise_exception_expired_access()
+                raise NoArchiveError(UNAVAILABLE_MESSAGE) from None
             sly.logger.warning(
                 f"Downloading request error, please wait ... Retrying ({retry_attemp}/8)"
             )
             if retry_attemp <= 4:
                 time.sleep(5)
             elif 4 < retry_attemp < 9:
-                time.sleep(10)
+                # a download that has begun may have taken hours
+                time.sleep(60 if total_size else 10)
         except Exception as e:
             retry_attemp += 1
             if retry_attemp == 3:
@@ -188,23 +366,30 @@ def download_file_from_storage(shared_link: str, destination_path: str, ent_type
             break
 
 
-def get_archive(project_info: sly.ProjectInfo) -> Dict:
+def get_archive(project_info: sly.ProjectInfo, retries: Optional[int] = None) -> Dict:
     """
     Get addresses of the project archive
 
     :param project_info: sly.ProjectInfo
+    :param retries: number of tries, the default of the SDK takes minutes
     :return: dict with addresses of files and annotations
     """
 
     try:
-        archive = g.api.post("projects.backup-archive.get", {ApiField.ID: project_info.id}).json()
+        archive = g.api.post(
+            "projects.backup-archive.get", {ApiField.ID: project_info.id}, retries=retries
+        ).json()
     except requests.exceptions.HTTPError as e:
         if e.response.status_code == 403:
             raise NoArchiveError(NO_RIGHTS_MESSAGE) from None
+        if e.response.status_code == 410:
+            raise NoArchiveError(MISSING_ARCHIVE_MESSAGE) from None
         if e.response.status_code != 404:
             raise
         # instances without this method give the addresses with the project
         archive = project_info.backup_archive
+    except requests.exceptions.RetryError:
+        raise StorageUnreachableError(UNAVAILABLE_MESSAGE) from None
 
     if not archive or not archive.get(ApiField.URL):
         raise NoArchiveError(NO_ARCHIVE_MESSAGE)
@@ -218,15 +403,27 @@ def download_backup(project_info: sly.ProjectInfo):
     :param project_info: sly.ProjectInfo
     """
 
-    archive = get_archive(project_info)
-    files_archive_url = archive.get(ApiField.URL)
-    annotations_archive_url = archive.get(ApiField.ANN_URL)
+    # the user waits for this one, a download that has begun can wait longer
+    archive = get_archive(project_info, retries=2)
+    files_link = ArchiveLink(archive[ApiField.URL])
+    annotations_url = archive.get(ApiField.ANN_URL)
+    # its time runs while the files are downloaded
+    annotations_link = ArchiveLink(annotations_url) if annotations_url else None
 
-    if files_archive_url:
-        download_file_from_storage(files_archive_url, g.archive_files_path, "files")
+    download_file_from_storage(
+        files_link,
+        lambda: ArchiveLink(get_archive(project_info)[ApiField.URL]),
+        g.archive_files_path,
+        "files",
+    )
 
-    if annotations_archive_url:
-        download_file_from_storage(annotations_archive_url, g.archive_ann_path, "annotations")
+    if annotations_link:
+        download_file_from_storage(
+            annotations_link,
+            lambda: ArchiveLink(get_archive(project_info)[ApiField.ANN_URL]),
+            g.archive_ann_path,
+            "annotations",
+        )
 
 
 def is_tar_part(filename: str) -> bool:
