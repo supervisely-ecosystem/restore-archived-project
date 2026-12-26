@@ -20,7 +20,7 @@
 
 ## Overview
 
-📤 This **system application** allows every user to restore their archived projects.
+📤 This **system application** allows admins and developers of a team to restore its archived projects.
 
 ## How to Run
 
