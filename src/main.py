@@ -45,7 +45,7 @@ class ExpiredAccessError(Exception):
 
 class NoArchiveError(Exception):
     """
-    Error that indicates that the archive of the project cannot be downloaded
+    Error that tells why the archive of the project cannot be downloaded
     """
 
 
@@ -68,15 +68,19 @@ EXPIRED_ACCESS_TITLE = (
 )
 EXPIRED_ACCESS_DESCRIPTION = f"Please contact support to restore your data."
 
-NO_RIGHTS_TITLE = "You don't have the rights to download this project"
-NO_RIGHTS_DESCRIPTION = "Please ask an admin or a developer of the team to restore or download it."
-NO_ARCHIVE_TITLE = "This project has no archive"
-NO_ARCHIVE_DESCRIPTION = "Please check that the project is archived and isn't in the trash bin."
+NO_RIGHTS_MESSAGE = (
+    "You don't have the rights to download this project. "
+    "Please ask an admin or a developer of the team to restore or download it."
+)
+NO_ARCHIVE_MESSAGE = (
+    "This project has no archive. "
+    "Please check that the project is archived and isn't in the trash bin."
+)
 
 
-def set_output_error(task_id: int, title: str, description: str) -> Dict:
+def set_output_expired_access(task_id: int) -> Dict:
     """
-    Set task output that tells why the archive cannot be downloaded
+    Set task output for expired access error
     """
 
     output = {
@@ -88,8 +92,8 @@ def set_output_error(task_id: int, title: str, description: str) -> Dict:
                 # "color": "#f5a040",
                 # "backgroundColor": "#ffdeb9",
             },
-            "title": title,
-            "description": description,
+            "title": EXPIRED_ACCESS_TITLE,
+            "description": EXPIRED_ACCESS_DESCRIPTION,
             "showLogs": False,
             "isError": True,
         }
@@ -107,7 +111,7 @@ def raise_exception_expired_access():
     Log expired access warning and stop the app
     """
     sly.logger.warning("Downloading has failed: data access expired, please contact support.")
-    set_output_error(g.task_id, EXPIRED_ACCESS_TITLE, EXPIRED_ACCESS_DESCRIPTION)
+    set_output_expired_access(g.task_id)
     raise ExpiredAccessError(EXPIRED_ACCESS_TITLE)
 
 
@@ -184,15 +188,6 @@ def download_file_from_storage(shared_link: str, destination_path: str, ent_type
             break
 
 
-def raise_exception_no_archive(title: str, description: str):
-    """
-    Tell why there is nothing to download and stop the app
-    """
-    sly.logger.warning(f"{title}. {description}")
-    set_output_error(g.task_id, title, description)
-    raise NoArchiveError(title)
-
-
 def get_archive(project_info: sly.ProjectInfo) -> Dict:
     """
     Get addresses of the project archive
@@ -201,20 +196,18 @@ def get_archive(project_info: sly.ProjectInfo) -> Dict:
     :return: dict with addresses of files and annotations
     """
 
-    archive = None
     try:
         archive = g.api.post("projects.backup-archive.get", {ApiField.ID: project_info.id}).json()
     except requests.exceptions.HTTPError as e:
-        status_code = e.response.status_code
-        if status_code == 403:
-            raise_exception_no_archive(NO_RIGHTS_TITLE, NO_RIGHTS_DESCRIPTION)
-        if status_code != 404:
+        if e.response.status_code == 403:
+            raise NoArchiveError(NO_RIGHTS_MESSAGE) from None
+        if e.response.status_code != 404:
             raise
         # instances without this method give the addresses with the project
         archive = project_info.backup_archive
 
     if not archive or not archive.get(ApiField.URL):
-        raise_exception_no_archive(NO_ARCHIVE_TITLE, NO_ARCHIVE_DESCRIPTION)
+        raise NoArchiveError(NO_ARCHIVE_MESSAGE)
     return archive
 
 
@@ -730,7 +723,7 @@ def main():
     """
     try:
         download_backup(g.project_info)
-    except (ExpiredAccessError, NoArchiveError):
+    except ExpiredAccessError:
         return
     unzip_archive(g.archive_files_path, g.temp_files_path)
     if g.project_type == sly.ProjectType.IMAGES.value:
