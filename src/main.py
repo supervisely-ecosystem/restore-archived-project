@@ -98,13 +98,15 @@ LINK_REFUSED_STATUSES = (401, 403, 404, 410)
 STORAGE_BUSY_STATUSES = (429, 503)
 BUSY_MESSAGE = "The storage of archives is busy. The download starts or goes on by itself, waiting"
 UNREACHABLE_MESSAGE = (
-    "The storage of archives can't be reached. The download goes on by itself, waiting"
+    "The storage of archives can't be reached. The download starts or goes on by itself, waiting"
 )
 FIRST_PAUSE_SEC = 5
 MAX_PAUSE_SEC = 120
 MAX_RETRY_AFTER_SEC = 600
 # without a single new byte
 MAX_WAIT_SEC = 6 * 60 * 60
+# a large archive can take long for each percent
+SHOW_PROGRESS_SEC = 60
 
 NO_RIGHTS_MESSAGE = (
     "You don't have the rights to download this project. "
@@ -261,9 +263,11 @@ def download_file_from_storage(
     sly.logger.info(f"Started downloading backup {ent_type}")
 
     retry_attemp = 0
-    timeout = 10
+    # many downloads share the storage, so the next bytes can take a while
+    timeout = 60
     pause_idx = 0
     last_byte_time = time.monotonic()
+    shown_time = last_byte_time
 
     total_size = None
     md5 = None
@@ -305,10 +309,11 @@ def download_file_from_storage(
                     raise requests.exceptions.RequestException(msg)
                 if total_size is None:
                     total_size = int(response.headers.get("content-length", 0))
-                    progress_bar = tqdm(
-                        desc=f"Downloading backup {ent_type}...",
-                        total=total_size,
+                    progress = sly.Progress(
+                        f"Downloading backup {ent_type}...",
+                        total_size,
                         is_size=True,
+                        need_info_log=True,
                     )
                     md5 = get_md5(link.url, response)
                 sly.logger.debug("Connection established")
@@ -321,7 +326,10 @@ def download_file_from_storage(
                         file.write(chunk)
                         if md5:
                             file_hash.update(chunk)
-                        progress_bar.update(len(chunk))
+                        progress.iters_done_report(len(chunk))
+                        if shown_time is None or last_byte_time - shown_time > SHOW_PROGRESS_SEC:
+                            progress.report_progress()
+                            shown_time = last_byte_time
                 size = file.tell()
             # a cut connection can look like the end of the file
             if size < total_size:
@@ -337,6 +345,8 @@ def download_file_from_storage(
                 # there was a link before, so hours of downloading may be behind
                 wait_for_storage(UNREACHABLE_MESSAGE, pause_idx)
             pause_idx += 1
+            # the task shows the message about waiting until the progress is shown again
+            shown_time = None
         except (NoArchiveError, ExpiredAccessError):
             raise
         except requests.exceptions.RequestException as e:
@@ -348,7 +358,7 @@ def download_file_from_storage(
                     raise_exception_expired_access()
                 raise NoArchiveError(UNAVAILABLE_MESSAGE) from None
             sly.logger.warning(
-                f"Downloading request error, please wait ... Retrying ({retry_attemp}/8)"
+                f"The download was interrupted. It goes on by itself, try {retry_attemp} of 8"
             )
             if retry_attemp <= 4:
                 time.sleep(5)
@@ -403,8 +413,19 @@ def download_backup(project_info: sly.ProjectInfo):
     :param project_info: sly.ProjectInfo
     """
 
-    # the user waits for this one, a download that has begun can wait longer
-    archive = get_archive(project_info, retries=2)
+    start_time = time.monotonic()
+    pause_idx = 0
+    while True:
+        try:
+            # few tries, so that the user sees soon that the task waits
+            archive = get_archive(project_info, retries=2)
+            break
+        except StorageUnreachableError:
+            if time.monotonic() - start_time > MAX_WAIT_SEC:
+                raise
+            wait_for_storage(UNREACHABLE_MESSAGE, pause_idx)
+            pause_idx += 1
+
     files_link = ArchiveLink(archive[ApiField.URL])
     annotations_url = archive.get(ApiField.ANN_URL)
     # its time runs while the files are downloaded
